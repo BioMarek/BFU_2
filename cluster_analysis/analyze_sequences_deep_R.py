@@ -410,6 +410,88 @@ def make_distribution_figure(df: pd.DataFrame) -> None:
     plt.close(fig)
 
 
+def make_highlight_figure(
+    df: pd.DataFrame,
+    y_col: str,
+    y_label: str,
+    title: str,
+    filename: str,
+) -> None:
+    sns.set_theme(style="whitegrid", context="talk")
+    fig, ax = plt.subplots(figsize=(11, 8))
+
+    group_colors = {"G1": "#2ca02c", "G2": "#d62728"}
+    cluster_span_colors = {0: "#ff7f0e", 1: "#1f77b4"}
+    df = df.copy()
+    df["group"] = np.where(df["repeat"].isin(ACTIVE_REPEATS), "G1", "G2")
+
+    y_cap = df[y_col].quantile(0.995) * 1.05
+    y_floor = min(0.0, float(df[y_col].min()))
+
+    for cluster in sorted(df["cluster"].unique()):
+        subset = df[df["cluster"] == cluster]
+        if subset.empty:
+            continue
+        for group in ("G1", "G2"):
+            points = subset[subset["group"] == group]
+            if points.empty:
+                continue
+            ax.scatter(
+                points["length"],
+                points[y_col],
+                c=group_colors[group],
+                s=22,
+                alpha=0.65,
+                linewidths=0,
+                zorder=3,
+            )
+
+    low, high = df["length"].quantile(0.001), df["length"].quantile(0.999)
+    pad_x = (high - low) * 0.06
+    gap = (high - low) * 0.02
+    centers = np.sort(df.groupby("cluster")["length"].median().to_numpy())
+    boundaries = []
+    for left, right in zip(centers[:-1], centers[1:]):
+        boundaries.append((left + right) / 2)
+
+    edges = [low - pad_x, *boundaries, high + pad_x]
+    for cluster, (x0, x1) in enumerate(zip(edges[:-1], edges[1:])):
+        color = cluster_span_colors.get(cluster, "#888888")
+        ax.axvspan(x0 - gap / 2, x1 + gap / 2, color=color, alpha=0.10, zorder=1)
+        ax.axvline(x0, color=color, linestyle="--", linewidth=1.2, alpha=0.7, zorder=2)
+        ax.axvline(x1, color=color, linestyle="--", linewidth=1.2, alpha=0.7, zorder=2)
+        ax.text(
+            (max(x0, low - pad_x) + min(x1, high + pad_x)) / 2,
+            y_floor + (y_cap - y_floor) * 0.97,
+            f"Cluster {cluster}",
+            ha="center",
+            va="top",
+            color=color,
+            fontweight="bold",
+            fontsize=14,
+        )
+
+    ax.set_xlim(low - pad_x, high + pad_x)
+    ax.set_ylim(y_floor, y_cap)
+    ax.set_xlabel("Sequence length (bp)")
+    ax.set_ylabel(y_label)
+    ax.set_title(title)
+
+    handles = [
+        plt.Line2D([], [], marker="o", linestyle="", color="#2ca02c", label="G1 (R1, R2, R3)"),
+        plt.Line2D([], [], marker="o", linestyle="", color="#d62728", label="G2 (R4, R5)"),
+    ]
+    handles += [
+        Patch(color=cluster_span_colors[c], alpha=0.25, label=f"Cluster {c} region")
+        for c in sorted(cluster_span_colors)
+    ]
+    ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=2, frameon=False)
+
+    fig.tight_layout()
+    fig.savefig(OUTPUT_DIR / filename, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> None:
     if not FASTA_PATH.exists():
         raise FileNotFoundError(f"Input FASTA not found: {FASTA_PATH}")
@@ -546,8 +628,30 @@ def main() -> None:
     statistic, p_value = kruskal(*[df.loc[df["repeat"] == repeat, "mutation_rate"] for repeat in REPEAT_ORDER])
     print(f"\nKruskal-Wallis across repeat classes: H={statistic:.2f}, p={p_value:.3e}")
 
+    df["snps_per_100bp"] = df["mutations"] / df["length"] * 100
+
     make_main_figure(df, verdict)
     make_distribution_figure(df)
+    make_highlight_figure(
+        df,
+        "mutations",
+        "Number of SNPs vs consensus",
+        "Length vs absolute SNPs with K-means clusters highlighted (k=2)",
+        "cluster_highlight_length_vs_snps.png",
+    )
+
+    density_df = df.copy()
+    density_labels, _, _ = fit_kmeans(density_df, ["length", "snps_per_100bp"])
+    density_df["cluster"] = density_labels
+    print("\nK-means (k=2) on length + SNPs per 100 bp, repeat class by cluster:")
+    print(pd.crosstab(density_df["repeat"], density_df["cluster"]).reindex(REPEAT_ORDER).to_string())
+    make_highlight_figure(
+        density_df,
+        "snps_per_100bp",
+        "SNPs per 100 bp",
+        "Length vs SNP density with K-means clusters highlighted (k=2)",
+        "cluster_highlight_length_vs_snp_rate.png",
+    )
 
     output_columns = [
         "header",
@@ -558,6 +662,7 @@ def main() -> None:
         "strand",
         "length",
         "mutations",
+        "snps_per_100bp",
         "mutation_rate",
         "mutations_per_monomer",
         "cluster",
@@ -569,6 +674,8 @@ def main() -> None:
     print("\nSaved outputs:")
     print(f"  {OUTPUT_DIR / 'cluster_analysis_R.png'}")
     print(f"  {OUTPUT_DIR / 'mutation_distributions.png'}")
+    print(f"  {OUTPUT_DIR / 'cluster_highlight_length_vs_snps.png'}")
+    print(f"  {OUTPUT_DIR / 'cluster_highlight_length_vs_snp_rate.png'}")
     print(f"  {OUTPUT_DIR / 'sequence_analysis_results.csv'}")
     print(f"  {OUTPUT_DIR / 'clustering_sensitivity.csv'}")
 
