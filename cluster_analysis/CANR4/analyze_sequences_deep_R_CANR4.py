@@ -7,14 +7,18 @@ from the input sequences.
 
 CANR4 (156 bp) is shorter than the repeat period of the data (~159 bp), so a
 gap-free comparison would drift out of register in dimers/trimers. Each sequence
-is therefore aligned (affine gaps) to tandem copies of CANR4 with a wrap-around
-alignment: any start phase, the alignment may run through as many repeat units
-as needed. Substitutions and indels are counted from the traceback and
+is therefore aligned (affine gaps) to tandem copies of CANR4: any start phase,
+the alignment may run through as many repeat units as needed. Substitutions and
+indels are counted from the alignment and
 ``mutations`` = substitutions + insertion events + deletion events.
+
+Alignment uses Bio.Align.PairwiseAligner: global alignment of the whole sequence
+against a linear tandem of CANR4 copies, with free end gaps in the consensus.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -26,6 +30,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from Bio.Align import PairwiseAligner
 from matplotlib.patches import Patch
 from scipy.stats import chi2_contingency, kruskal, mannwhitneyu
 from sklearn.cluster import KMeans
@@ -48,8 +53,6 @@ PERIOD_RANGE = (140, 180)
 MISMATCH_COST = 1
 GAP_OPEN_COST = 2  # a gap of length L costs GAP_OPEN_COST + L * GAP_EXTEND_COST
 GAP_EXTEND_COST = 1
-ALIGN_BATCH_SIZE = 256
-INF_COST = 1 << 28
 N_CLUSTERS = 2
 RANDOM_STATE = 42
 
@@ -60,10 +63,6 @@ for _code, _base in enumerate(b"ACGT"):
 
 def encode(sequence: str) -> np.ndarray:
     return BASE_CODE[np.frombuffer(sequence.encode("ascii"), dtype=np.uint8)]
-
-
-def decode(encoded: np.ndarray) -> str:
-    return "".join("ACGT"[int(base)] for base in encoded)
 
 
 def read_fasta(path: Path) -> tuple[pd.DataFrame, int, int]:
@@ -135,14 +134,6 @@ def detect_period(sequences: list[str], low: int, high: int, max_sequences: int 
     return min(scores, key=scores.get), scores
 
 
-def phase_mismatches(encoded: np.ndarray, consensus: np.ndarray) -> np.ndarray:
-    n = encoded.size
-    periods = consensus.size
-    phases = np.arange(periods)
-    indices = (np.arange(n)[None, :] + phases[:, None]) % periods
-    return (consensus[indices] != encoded[None, :]).sum(axis=1)
-
-
 def read_consensus(path: Path) -> tuple[str, str]:
     name = None
     chunks: list[str] = []
@@ -163,143 +154,96 @@ def read_consensus(path: Path) -> tuple[str, str]:
     return name or path.stem, sequence
 
 
-def _traceback(
-    b: int,
-    n: int,
-    j: int,
-    seq: np.ndarray,
-    consensus: np.ndarray,
-    ptr_g: np.ndarray,
-    ptr_h: np.ndarray,
-    ptr_f: np.ndarray,
-    e_len: np.ndarray,
-) -> dict[str, int]:
-    """Walk back through the stored pointers and count edit operations."""
-    period = consensus.size
+def _counts_from_alignment(alignment, target: np.ndarray, query: np.ndarray, period: int) -> dict[str, int]:
+    """Count substitutions and indels from a Biopython alignment's aligned blocks.
+
+    Gaps before the first / after the last aligned block on the target (consensus)
+    side are the free, unaligned flanks of the tandem and are not counted.
+    """
+    target_blocks, query_blocks = alignment.aligned
+    n = query.size
     subs = ins_events = ins_bp = del_events = del_bp = 0
-    i = n
-    state = "H"
-    while i > 0:
-        if state == "H":
-            if ptr_h[i, b, j]:
-                length = int(e_len[i, b, j])
+    if len(query_blocks) == 0:
+        return {
+            "substitutions": 0, "insertion_events": 1, "insertion_bp": n,
+            "deletion_events": 0, "deletion_bp": 0, "phase": 0,
+        }
+
+    def add_insertion(length: int) -> None:
+        nonlocal ins_events, ins_bp
+        if length > 0:
+            ins_events += 1
+            ins_bp += length
+
+    add_insertion(int(query_blocks[0][0]))
+    previous_t = previous_q = None
+    for (t0, t1), (q0, q1) in zip(target_blocks, query_blocks):
+        if previous_t is not None:
+            add_insertion(int(q0 - previous_q))
+            if t0 > previous_t:
                 del_events += 1
-                del_bp += length
-                j = (j - length) % period
-            state = "G"
-        elif state == "G":
-            if ptr_g[i, b, j]:
-                state = "F"
-            else:
-                previous = (j - 1) % period
-                subs += int(seq[i - 1] != consensus[previous])
-                i -= 1
-                j = previous
-                state = "H"
-        else:  # state F: insertion of seq[i-1] relative to the consensus
-            ins_bp += 1
-            extended = bool(ptr_f[i, b, j])
-            i -= 1
-            if not extended:
-                ins_events += 1
-                state = "H"
+                del_bp += int(t0 - previous_t)
+        subs += int(np.count_nonzero(target[t0:t1] != query[q0:q1]))
+        previous_t, previous_q = t1, q1
+    add_insertion(int(n - previous_q))
+
     return {
         "substitutions": subs,
         "insertion_events": ins_events,
         "insertion_bp": ins_bp,
         "deletion_events": del_events,
         "deletion_bp": del_bp,
-        "phase": j,
+        "phase": int(target_blocks[0][0]) % period,
     }
 
 
-def align_to_tandem_consensus(encoded_sequences: list[np.ndarray], consensus: np.ndarray) -> list[dict[str, int]]:
-    """Wrap-around affine alignment of each sequence against tandem copies of ``consensus``.
+def make_biopython_aligner() -> PairwiseAligner:
+    """PairwiseAligner with affine gap costs (scores = -costs).
 
-    The whole sequence is aligned; the consensus may start at any phase and wrap any
-    number of times. DP state j = next consensus position to consume. Rows are
-    processed for a batch of sequences at once (vectorised over batch and phase);
-    in-row deletions are solved with a cumulative-minimum over a doubled circle.
+    Biopython's open score includes the first gap position, so a gap of length L
+    scores open + (L - 1) * extend = -(GAP_OPEN_COST + L * GAP_EXTEND_COST).
+    Deletions at the ends (consensus bases outside the sequence) are free, which
+    lets the sequence start at any phase of the tandem consensus.
     """
-    period = consensus.size
-    results: list[dict[str, int] | None] = [None] * len(encoded_sequences)
-    order = np.argsort([encoded.size for encoded in encoded_sequences], kind="stable")
-    circle = np.arange(2 * period)
-    previous_base = np.roll(consensus, 1)  # consensus[(j - 1) % period] at index j
-
-    for batch_start in range(0, len(order), ALIGN_BATCH_SIZE):
-        batch = order[batch_start : batch_start + ALIGN_BATCH_SIZE]
-        size = batch.size
-        lengths = np.array([encoded_sequences[index].size for index in batch])
-        n_max = int(lengths.max())
-        seqs = np.full((size, n_max), -1, dtype=np.int16)
-        for row, index in enumerate(batch):
-            seqs[row, : lengths[row]] = encoded_sequences[index]
-
-        ptr_g = np.zeros((n_max + 1, size, period), dtype=bool)  # True: G came from insertion (F)
-        ptr_h = np.zeros((n_max + 1, size, period), dtype=bool)  # True: H came from deletion (E)
-        ptr_f = np.zeros((n_max + 1, size, period), dtype=bool)  # True: insertion extended
-        e_len = np.zeros((n_max + 1, size, period), dtype=np.int16)
-
-        h_prev = np.zeros((size, period), dtype=np.int64)  # free start phase
-        f_prev = np.full((size, period), INF_COST, dtype=np.int64)
-        final_cost = np.zeros(size, dtype=np.int64)
-        final_phase = np.zeros(size, dtype=np.int64)
-
-        for i in range(1, n_max + 1):
-            base = seqs[:, i - 1][:, None]
-            match = np.roll(h_prev, 1, axis=1) + MISMATCH_COST * (previous_base[None, :] != base)
-            f_open = h_prev + GAP_OPEN_COST + GAP_EXTEND_COST
-            f_ext = f_prev + GAP_EXTEND_COST
-            ptr_f[i] = f_ext < f_open
-            f_cur = np.minimum(f_open, f_ext)
-            ptr_g[i] = f_cur < match
-            g_cur = np.minimum(match, f_cur)
-
-            # E[j] = min_k G[k] + open + extend * d,  d = steps from k forward to j (>= 1)
-            doubled = np.concatenate([g_cur, g_cur], axis=1) - GAP_EXTEND_COST * circle
-            running_min = np.minimum.accumulate(doubled, axis=1)
-            running_arg = np.maximum.accumulate(np.where(doubled == running_min, circle, 0), axis=1)
-            e_doubled = np.full_like(doubled, INF_COST)
-            e_doubled[:, 1:] = running_min[:, :-1] + GAP_OPEN_COST + GAP_EXTEND_COST * circle[1:]
-            d_doubled = np.zeros_like(doubled)
-            d_doubled[:, 1:] = circle[1:] - running_arg[:, :-1]
-            use_wrap = e_doubled[:, period:] < e_doubled[:, :period]
-            e_cur = np.where(use_wrap, e_doubled[:, period:], e_doubled[:, :period])
-            e_len[i] = np.where(use_wrap, d_doubled[:, period:], d_doubled[:, :period])
-            ptr_h[i] = e_cur < g_cur
-            h_cur = np.minimum(g_cur, e_cur)
-
-            finished = np.flatnonzero(lengths == i)
-            if finished.size:
-                final_phase[finished] = h_cur[finished].argmin(axis=1)
-                final_cost[finished] = h_cur[finished].min(axis=1)
-            h_prev, f_prev = h_cur, f_cur
-
-        for row, index in enumerate(batch):
-            counts = _traceback(
-                row, int(lengths[row]), int(final_phase[row]), seqs[row], consensus, ptr_g, ptr_h, ptr_f, e_len
-            )
-            cost = (
-                MISMATCH_COST * counts["substitutions"]
-                + GAP_OPEN_COST * (counts["insertion_events"] + counts["deletion_events"])
-                + GAP_EXTEND_COST * (counts["insertion_bp"] + counts["deletion_bp"])
-            )
-            if cost != final_cost[row]:
-                raise RuntimeError(f"Traceback cost {cost} != DP cost {final_cost[row]} for sequence {index}")
-            counts["alignment_cost"] = cost
-            results[index] = counts
-
-    return results  # type: ignore[return-value]
+    aligner = PairwiseAligner()
+    aligner.mode = "global"
+    aligner.match_score = 0
+    aligner.mismatch_score = -MISMATCH_COST
+    aligner.open_gap_score = -(GAP_OPEN_COST + GAP_EXTEND_COST)
+    aligner.extend_gap_score = -GAP_EXTEND_COST
+    aligner.end_deletion_score = 0
+    return aligner
 
 
-def annotate_mutations(df: pd.DataFrame, encoded_sequences: list[np.ndarray], consensus: np.ndarray) -> pd.DataFrame:
-    alignments = pd.DataFrame(align_to_tandem_consensus(encoded_sequences, consensus), index=df.index)
+def align_biopython(sequences: list[str], consensus_string: str) -> list[dict[str, int]]:
+    aligner = make_biopython_aligner()
+    period = len(consensus_string)
+    results = []
+    for sequence in sequences:
+        # one spare copy on each side plus one for deletions; ample for realistic indel loads
+        copies = math.ceil(len(sequence) / period) + 3
+        tandem = consensus_string * copies
+        alignment = aligner.align(tandem, sequence)[0]
+        counts = _counts_from_alignment(alignment, encode(tandem), encode(sequence), period)
+        cost = (
+            MISMATCH_COST * counts["substitutions"]
+            + GAP_OPEN_COST * (counts["insertion_events"] + counts["deletion_events"])
+            + GAP_EXTEND_COST * (counts["insertion_bp"] + counts["deletion_bp"])
+        )
+        if cost != -alignment.score:
+            raise RuntimeError(f"Counted cost {cost} != Biopython score {-alignment.score} for a sequence")
+        counts["alignment_cost"] = cost
+        results.append(counts)
+    return results
+
+
+def annotate_mutations(df: pd.DataFrame, alignment_results: list[dict[str, int]], period: int) -> pd.DataFrame:
+    alignments = pd.DataFrame(alignment_results, index=df.index)
     annotated = pd.concat([df, alignments], axis=1)
     annotated["indel_events"] = annotated["insertion_events"] + annotated["deletion_events"]
     annotated["mutations"] = annotated["substitutions"] + annotated["indel_events"]
     annotated["mutation_rate"] = annotated["mutations"] / annotated["length"]
-    annotated["mutations_per_monomer"] = annotated["mutations"] / (annotated["length"] / consensus.size)
+    annotated["mutations_per_monomer"] = annotated["mutations"] / (annotated["length"] / period)
     annotated["activity"] = np.where(annotated["repeat"].isin(ACTIVE_REPEATS), "active", "inactive")
     return annotated
 
@@ -359,7 +303,7 @@ def cluster_summary(df: pd.DataFrame, labels: np.ndarray) -> dict[str, float]:
     }
 
 
-def make_main_figure(df: pd.DataFrame, verdict: str) -> None:
+def make_main_figure(df: pd.DataFrame, verdict: str, suffix: str) -> None:
     sns.set_theme(style="whitegrid", context="talk")
     fig, axes = plt.subplots(2, 3, figsize=(19, 11))
 
@@ -476,11 +420,11 @@ def make_main_figure(df: pd.DataFrame, verdict: str) -> None:
 
     fig.suptitle(f"Rca3_R3 centromeric repeat clustering vs CANR4 — hypothesis {verdict}", fontsize=22)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
-    fig.savefig(OUTPUT_DIR / f"cluster_analysis_R{OUTPUT_SUFFIX}.png", dpi=160, bbox_inches="tight")
+    fig.savefig(OUTPUT_DIR / f"cluster_analysis_R{suffix}.png", dpi=160, bbox_inches="tight")
     plt.close(fig)
 
 
-def make_distribution_figure(df: pd.DataFrame) -> None:
+def make_distribution_figure(df: pd.DataFrame, suffix: str) -> None:
     sns.set_theme(style="whitegrid", context="talk")
     fig, axes = plt.subplots(1, 3, figsize=(19, 6))
     rate_cap = df["mutation_rate"].quantile(0.995) * 1.05
@@ -540,7 +484,7 @@ def make_distribution_figure(df: pd.DataFrame) -> None:
     ax.legend()
 
     fig.tight_layout()
-    fig.savefig(OUTPUT_DIR / f"mutation_distributions{OUTPUT_SUFFIX}.png", dpi=160, bbox_inches="tight")
+    fig.savefig(OUTPUT_DIR / f"mutation_distributions{suffix}.png", dpi=160, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -643,21 +587,30 @@ def main() -> None:
     if not CONSENSUS_PATH.exists():
         raise FileNotFoundError(f"Consensus FASTA not found: {CONSENSUS_PATH}")
     consensus_name, consensus_string = read_consensus(CONSENSUS_PATH)
-    consensus = encode(consensus_string)
-    print(f"Using reference consensus '{consensus_name}' from {CONSENSUS_PATH.name}, length {consensus.size} bp")
+    consensus_length = len(consensus_string)
+    print(f"Using reference consensus '{consensus_name}' from {CONSENSUS_PATH.name}, length {consensus_length} bp")
     print(f"Consensus: {consensus_string}")
-    if consensus.size != period:
+    if consensus_length != period:
         print(
-            f"Note: consensus length ({consensus.size} bp) differs from detected period ({period} bp); "
+            f"Note: consensus length ({consensus_length} bp) differs from detected period ({period} bp); "
             "indels are handled by alignment."
         )
 
-    encoded_sequences = [encode(sequence) for sequence in df["sequence"]]
     print(
-        f"Aligning sequences to tandem {consensus_name} "
+        f"\nAligning sequences to tandem {consensus_name} with Biopython PairwiseAligner "
         f"(mismatch {MISMATCH_COST}, gap open {GAP_OPEN_COST}, gap extend {GAP_EXTEND_COST})..."
     )
-    df = annotate_mutations(df, encoded_sequences, consensus)
+    alignment_results = align_biopython(df["sequence"].tolist(), consensus_string)
+    run_analysis(df, alignment_results, consensus_length)
+
+
+def run_analysis(
+    df: pd.DataFrame,
+    alignment_results: list[dict[str, int]],
+    consensus_length: int,
+) -> None:
+    suffix = OUTPUT_SUFFIX
+    df = annotate_mutations(df, alignment_results, consensus_length)
     print("Total edit operations vs consensus:")
     for column in ["substitutions", "insertion_events", "insertion_bp", "deletion_events", "deletion_bp"]:
         print(f"  {column}: {int(df[column].sum())}")
@@ -760,7 +713,7 @@ def main() -> None:
         )
     sensitivity = pd.DataFrame(sensitivity_rows)
     print(sensitivity.round(4).to_string(index=False))
-    sensitivity.to_csv(OUTPUT_DIR / f"clustering_sensitivity{OUTPUT_SUFFIX}.csv", index=False)
+    sensitivity.to_csv(OUTPUT_DIR / f"clustering_sensitivity{suffix}.csv", index=False)
 
     labels3, _, _ = fit_kmeans(df, ["length", "mutations"], n_clusters=3)
     print("\nLength + mutation structure with k=3 (sanity check for length classes):")
@@ -781,14 +734,14 @@ def main() -> None:
 
     df["snps_per_100bp"] = df["mutations"] / df["length"] * 100
 
-    make_main_figure(df, verdict)
-    make_distribution_figure(df)
+    make_main_figure(df, verdict, suffix)
+    make_distribution_figure(df, suffix)
     make_highlight_figure(
         df,
         "mutations",
         "Mutations vs CANR4 (SNPs + indel events)",
         "Length vs absolute SNPs with K-means clusters highlighted (k=2)",
-        f"cluster_highlight_length_vs_snps{OUTPUT_SUFFIX}.png",
+        f"cluster_highlight_length_vs_snps{suffix}.png",
     )
 
     density_df = df.copy()
@@ -801,7 +754,7 @@ def main() -> None:
         "snps_per_100bp",
         "Mutations per 100 bp",
         "Length vs SNP density with K-means clusters highlighted (k=2)",
-        f"cluster_highlight_length_vs_snp_rate{OUTPUT_SUFFIX}.png",
+        f"cluster_highlight_length_vs_snp_rate{suffix}.png",
     )
 
     output_columns = [
@@ -828,16 +781,15 @@ def main() -> None:
         "activity",
         "sequence",
     ]
-    df[output_columns].to_csv(OUTPUT_DIR / f"sequence_analysis_results{OUTPUT_SUFFIX}.csv", index=False)
+    df[output_columns].to_csv(OUTPUT_DIR / f"sequence_analysis_results{suffix}.csv", index=False)
 
     print("\nSaved outputs:")
-    print(f"  {OUTPUT_DIR / f'cluster_analysis_R{OUTPUT_SUFFIX}.png'}")
-    print(f"  {OUTPUT_DIR / f'mutation_distributions{OUTPUT_SUFFIX}.png'}")
-    print(f"  {OUTPUT_DIR / f'cluster_highlight_length_vs_snps{OUTPUT_SUFFIX}.png'}")
-    print(f"  {OUTPUT_DIR / f'cluster_highlight_length_vs_snp_rate{OUTPUT_SUFFIX}.png'}")
-    print(f"  {OUTPUT_DIR / f'sequence_analysis_results{OUTPUT_SUFFIX}.csv'}")
-    print(f"  {OUTPUT_DIR / f'clustering_sensitivity{OUTPUT_SUFFIX}.csv'}")
-
+    print(f"  {OUTPUT_DIR / f'cluster_analysis_R{suffix}.png'}")
+    print(f"  {OUTPUT_DIR / f'mutation_distributions{suffix}.png'}")
+    print(f"  {OUTPUT_DIR / f'cluster_highlight_length_vs_snps{suffix}.png'}")
+    print(f"  {OUTPUT_DIR / f'cluster_highlight_length_vs_snp_rate{suffix}.png'}")
+    print(f"  {OUTPUT_DIR / f'sequence_analysis_results{suffix}.csv'}")
+    print(f"  {OUTPUT_DIR / f'clustering_sensitivity{suffix}.csv'}")
 
 if __name__ == "__main__":
     main()
